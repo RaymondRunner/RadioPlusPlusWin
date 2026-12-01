@@ -28,7 +28,7 @@ while (Test-Path (Join-Path $dist "$buildName.exe")) {
 python -m PyInstaller --noconfirm --clean --onefile --windowed `
     --name $buildName --icon (Join-Path $root 'resources\icons\default\radio-original.ico') `
     --add-data "$(Join-Path $root 'resources');resources" `
-    --collect-submodules yt_dlp --copy-metadata yt-dlp --hidden-import unicodedata `
+    --collect-submodules yt_dlp --copy-metadata yt-dlp --collect-binaries imageio_ffmpeg --hidden-import unicodedata `
     --exclude-module requests --exclude-module urllib3 --exclude-module curl_cffi `
     --add-binary "$dll;." (Join-Path $root 'app.py')
 if ($LASTEXITCODE -ne 0) { throw 'No se pudo generar el ejecutable.' }

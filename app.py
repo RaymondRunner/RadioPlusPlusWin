@@ -9,12 +9,13 @@ import shutil
 import subprocess
 import sys
 import threading
+import uuid
 from urllib.parse import urlencode
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
-from PySide6.QtCore import QAbstractNativeEventFilter, QEvent, QObject, QLocale, QPoint, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QIcon, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QRegion
+from PySide6.QtCore import QAbstractNativeEventFilter, QEvent, QObject, QLocale, QPoint, QRectF, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QIcon, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QRegion
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QColorDialog, QComboBox, QDialog, QFontComboBox, QSpinBox, QKeySequenceEdit,
     QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
@@ -73,8 +74,9 @@ DEFAULTS = [
     {"Name": "Hit FM", "Url": "http://icecast.radiohitfm.cdnvideo.ru/hit.mp3", "Included": True},
     {"Name": "Chillout", "Url": "http://ic7.101.ru:8000/c15_3", "Included": False},
 ]
-EXTRACTOR_HOSTS = ("youtube.com", "youtu.be", "soundcloud.com", "mixcloud.com",
-                    "bandcamp.com", "twitch.tv", "vimeo.com")
+EXTRACTOR_HOSTS = ("youtube.com", "youtu.be", "youtube-nocookie.com", "youtube.googleapis.com",
+                   "soundcloud.com", "mixcloud.com",
+                   "bandcamp.com", "twitch.tv", "vimeo.com")
 STATION_FILE_FORMAT = "RadioPlusPlus-station-v1"
 BACKUP_FILE_FORMAT = "RadioPlusPlus-stations-backup-v1"
 
@@ -155,6 +157,35 @@ def resolve_media(url):
         if not stream:
             raise ValueError("yt-dlp no devolvió un stream reproducible.")
         return stream
+
+
+def recognize_song(stream, token):
+    """Capture a short sample on demand; never send the station URL or credentials to ffmpeg."""
+    import imageio_ffmpeg
+    command = [imageio_ffmpeg.get_ffmpeg_exe(), "-nostdin", "-loglevel", "error",
+               "-rw_timeout", "15000000", "-i", stream, "-t", "12",
+               "-vn", "-ac", "1", "-ar", "16000", "-f", "mp3", "pipe:1"]
+    try:
+        sample = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                timeout=35, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("Audio capture timed out.") from exc
+    if sample.returncode or len(sample.stdout) < 1000:
+        raise RuntimeError("Could not capture audio from this stream.")
+    boundary = uuid.uuid4().hex
+    body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"api_token\"\r\n\r\n"
+            f"{token}\r\n--{boundary}\r\n"
+            "Content-Disposition: form-data; name=\"file\"; filename=\"sample.mp3\"\r\n"
+            "Content-Type: audio/mpeg\r\n\r\n").encode() + sample.stdout + f"\r\n--{boundary}--\r\n".encode()
+    request = Request("https://api.audd.io/", data=body,
+                      headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    with urlopen(request, timeout=35) as response:
+        data = json.load(response)
+    if data.get("status") != "success":
+        error = data.get("error") or {}
+        raise RuntimeError(str(error.get("error_message") or error.get("message") or "AudD error"))
+    result = data.get("result")
+    return f"{result.get('artist', '')} — {result.get('title', '')}" if result else None
 
 
 def asset_path(name):
@@ -267,6 +298,18 @@ class WindowsHotkeyFilter(QAbstractNativeEventFilter):
         return False, 0
 
 
+class MpvEvent(ctypes.Structure):
+    _fields_ = [("event_id", ctypes.c_int), ("error", ctypes.c_int),
+                ("reply_userdata", ctypes.c_uint64), ("data", ctypes.c_void_p)]
+
+
+class MpvEndFile(ctypes.Structure):
+    _fields_ = [("reason", ctypes.c_int), ("error", ctypes.c_int),
+                ("playlist_entry_id", ctypes.c_int64),
+                ("playlist_insert_id", ctypes.c_int64),
+                ("playlist_insert_num_entries", ctypes.c_int)]
+
+
 def readable_color(foreground, background, fallback="#f0f3ef"):
     def luminance(color):
         rgb = QColor(color)
@@ -306,6 +349,8 @@ class Audio:
         self.lib.mpv_get_property_string.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
         self.lib.mpv_get_property_string.restype = ctypes.c_void_p
         self.lib.mpv_free.argtypes = [ctypes.c_void_p]
+        self.lib.mpv_wait_event.argtypes = [ctypes.c_void_p, ctypes.c_double]
+        self.lib.mpv_wait_event.restype = ctypes.POINTER(MpvEvent)
         self.lib.mpv_terminate_destroy.argtypes = [ctypes.c_void_p]
         self.ctx = self.lib.mpv_create()
         if not self.ctx:
@@ -313,9 +358,12 @@ class Audio:
         self.check(self.lib.mpv_set_option_string(self.ctx, b"vid", b"no"))
         self.check(self.lib.mpv_set_option_string(self.ctx, b"terminal", b"no"))
         self.check(self.lib.mpv_set_option_string(self.ctx, b"ytdl", b"no"))
+        self.check(self.lib.mpv_set_option_string(self.ctx, b"network-timeout", b"15"))
         self.check(self.lib.mpv_initialize(self.ctx))
         self.playing = False
         self.paused = False
+        self.active_entry_id = None
+        self.loaded = False
         self.volume(volume)
 
     @staticmethod
@@ -330,6 +378,9 @@ class Audio:
         self.check(self.lib.mpv_command(self.ctx, array))
 
     def play(self, url):
+        self.poll_events()
+        self.active_entry_id = None
+        self.loaded = False
         self.command("loadfile", url, "replace")
         self.playing, self.paused = True, False
 
@@ -339,8 +390,31 @@ class Audio:
         self.paused = not self.paused
 
     def stop(self):
+        self.active_entry_id = None
+        self.loaded = False
         self.command("stop")
         self.playing = self.paused = False
+
+    def poll_events(self):
+        events = []
+        while True:
+            event = self.lib.mpv_wait_event(self.ctx, 0).contents
+            if event.event_id == 0:
+                break
+            if event.event_id == 6 and event.data:
+                self.active_entry_id = ctypes.cast(
+                    event.data, ctypes.POINTER(ctypes.c_int64)).contents.value
+            elif event.event_id == 8 and self.active_entry_id is not None:
+                self.loaded = True
+                events.append(("loaded", 0))
+            elif event.event_id == 7 and event.data:
+                ended = ctypes.cast(event.data, ctypes.POINTER(MpvEndFile)).contents
+                if ended.playlist_entry_id == self.active_entry_id:
+                    self.active_entry_id = None
+                    self.playing = self.paused = False
+                    if ended.reason in (0, 4):
+                        events.append(("ended", ended.error))
+        return events
 
     def volume(self, value):
         number = ctypes.c_double(value)
@@ -371,6 +445,10 @@ class SearchSignals(QObject):
 
 class PlaybackSignals(QObject):
     resolved = Signal(int, object, str)
+
+
+class AnalysisSignals(QObject):
+    finished = Signal(int, object, object)
 
 
 def paint_rounded_background(widget, background, border):
@@ -786,6 +864,19 @@ class PreferencesPage(QWidget):
             button = QPushButton(radio.tr(key))
             button.clicked.connect(handler)
             security_layout.addWidget(button)
+        security_layout.addWidget(QLabel(radio.tr("audd_token_label")))
+        dashboard = QPushButton(radio.tr("audd_dashboard"))
+        dashboard.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl("https://dashboard.audd.io/")))
+        security_layout.addWidget(dashboard)
+        token = QLineEdit(radio.config.get("AudDToken", ""))
+        token.setEchoMode(QLineEdit.EchoMode.Password)
+        token.setPlaceholderText(radio.tr("audd_token_hint"))
+        token.editingFinished.connect(lambda: self.update_value("AudDToken", token.text().strip()))
+        security_layout.addWidget(token)
+        note = QLabel(radio.tr("audd_privacy"))
+        note.setWordWrap(True)
+        security_layout.addWidget(note)
         security_layout.addStretch()
 
     def save_backup(self):
@@ -883,8 +974,7 @@ class Popup(QWidget):
         analyze.setObjectName("songAnalyze")
         analyze.setFixedSize(30, 30)
         icon_button(analyze, "analyze_song", radio, 20, icon_only=True)
-        analyze.clicked.connect(lambda: QMessageBox.information(
-            self, "Radio++", radio.tr("analysis_unavailable")))
+        analyze.clicked.connect(radio.analyze_song)
         song_row.addWidget(analyze)
         layout.addLayout(song_row)
         self.stations = QListWidget()
@@ -977,7 +1067,8 @@ class Popup(QWidget):
         self.update_icons()
 
     def update_song(self):
-        title = self.radio.audio.song_title() if self.radio.current else ""
+        title = self.radio.analyzed_song or (
+            self.radio.audio.song_title() if self.radio.current else "")
         if self.radio.current and title == self.radio.current["Name"]:
             title = ""
         if self.song.text() != (title or self.radio.tr("no_song")):
@@ -1014,8 +1105,15 @@ class RadioApp:
         self.audio = Audio(self.config["Volume"])
         self.current = None
         self.playback_version = 0
+        self.connection_retries = 0
+        self.reconnect_timer = QTimer(singleShot=True)
+        self.reconnect_timer.timeout.connect(self.retry_connection)
         self.playback_signals = PlaybackSignals()
         self.playback_signals.resolved.connect(self._play_resolved)
+        self.analysis_signals = AnalysisSignals()
+        self.analysis_signals.finished.connect(self.analysis_finished)
+        self.analysis_pending = False
+        self.analyzed_song = ""
         self.window = Manager(self)
         self.popup = Popup(self)
         self.tray = Tray(self)
@@ -1029,6 +1127,10 @@ class RadioApp:
             if reason == QSystemTrayIcon.ActivationReason.Trigger else None)
         self.tray.show()
         self.apply_style()
+        self.audio_timer = QTimer()
+        self.audio_timer.setInterval(250)
+        self.audio_timer.timeout.connect(self.check_audio)
+        self.audio_timer.start()
         self.shortcut_errors = {}
         self.register_shortcuts()
 
@@ -1252,14 +1354,61 @@ class RadioApp:
         self.open_manager()
         self.window.tabs.setCurrentWidget(self.window.preferences_page)
 
+    def analyze_song(self):
+        if self.analysis_pending:
+            return
+        if not self.current or not self.audio.playing:
+            self.analyzed_song = self.tr("analysis_no_stream")
+            self.popup.update_song()
+            return
+        token = self.config.get("AudDToken", "").strip()
+        if not token:
+            self.analyzed_song = self.tr("analysis_no_token")
+            self.popup.update_song()
+            return
+        station = self.current
+        version = self.playback_version
+        self.analysis_pending = True
+        self.analyzed_song = self.tr("analysis_working")
+        self.popup.update_song()
+        self.popup.findChild(QPushButton, "songAnalyze").setEnabled(False)
+
+        def work():
+            try:
+                stream = resolve_media(station["Url"]) if needs_extractor(station) else station["Url"]
+                result = recognize_song(stream, token)
+                self.analysis_signals.finished.emit(version, result, None)
+            except Exception as exc:
+                self.analysis_signals.finished.emit(version, None, str(exc))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def analysis_finished(self, version, result, error):
+        self.analysis_pending = False
+        self.popup.findChild(QPushButton, "songAnalyze").setEnabled(True)
+        if version != self.playback_version:
+            return
+        self.analyzed_song = self.tr("analysis_error", error=error) if error else (
+            result or self.tr("analysis_no_match"))
+        self.popup.update_song()
+
     def play(self, station):
         self.playback_version += 1
-        version = self.playback_version
+        self.analyzed_song = ""
+        self.connection_retries = 0
+        self.reconnect_timer.stop()
         self.current = station
+        self.connect_station(self.playback_version, station)
+
+    def connect_station(self, version, station):
+        if version != self.playback_version or self.current is None:
+            return
+        label = self.tr("starting", station=station["Name"]) if not self.connection_retries else station["Name"]
+        self.popup.now.setText(label)
         if needs_extractor(station):
             self.audio.stop()
             self.popup.refresh()
-            self.popup.now.setText(self.tr("starting", station=station["Name"]))
+            self.popup.now.setText(label)
             signals = self.playback_signals
             url = station["Url"]
 
@@ -1277,19 +1426,52 @@ class RadioApp:
         if version != self.playback_version:
             return
         if stream.startswith("ERROR: "):
-            self.current = None
-            self.popup.refresh()
-            self.tray.showMessage("Radio++ · yt-dlp", stream[7:],
-                                  QSystemTrayIcon.MessageIcon.Warning, 6000)
+            self.connection_failed(stream[7:])
             return
         try:
             self.audio.play(stream)
             self.current = station
             self.popup.refresh()
+            if not self.connection_retries:
+                self.popup.now.setText(self.tr("starting", station=station["Name"]))
             self.apply_style()
         except Exception as exc:
-            self.tray.showMessage("Radio++ · " + self.tr("playback_error"), str(exc),
+            self.connection_failed(str(exc))
+
+    def check_audio(self):
+        if not self.current:
+            self.audio.poll_events()
+            return
+        for event, error in self.audio.poll_events():
+            if event == "loaded":
+                self.connection_retries = 0
+                self.popup.now.setText(self.current["Name"])
+                self.popup.refresh()
+            elif event == "ended":
+                self.connection_failed(str(error) if error else self.tr("stream_ended"))
+
+    def connection_failed(self, detail):
+        if not self.current or self.reconnect_timer.isActive():
+            return
+        self.audio.stop()
+        self.connection_retries += 1
+        version = self.playback_version
+        self.popup.refresh()
+        self.popup.now.setText(self.tr("connection_error"))
+        if self.connection_retries == 1 or self.connection_retries % 5 == 0:
+            self.tray.showMessage("Radio++ · " + self.tr("playback_error"),
+                                  self.tr("retrying_connection", error=detail),
                                   QSystemTrayIcon.MessageIcon.Warning, 6000)
+        QTimer.singleShot(2500, lambda: self.restore_station_name(version))
+        self.reconnect_timer.start(min(60, 2 ** min(self.connection_retries + 1, 6)) * 1000)
+
+    def restore_station_name(self, version):
+        if version == self.playback_version and self.current and not self.audio.playing:
+            self.popup.now.setText(self.current["Name"])
+
+    def retry_connection(self):
+        if self.current:
+            self.connect_station(self.playback_version, self.current)
 
     def toggle(self):
         try:
@@ -1343,6 +1525,9 @@ class RadioApp:
 
     def stop(self):
         self.playback_version += 1
+        self.analyzed_song = ""
+        self.reconnect_timer.stop()
+        self.connection_retries = 0
         self.audio.stop()
         self.current = None
         self.popup.refresh()
@@ -1367,6 +1552,8 @@ class RadioApp:
         self.popup.refresh()
 
     def quit(self):
+        self.audio_timer.stop()
+        self.reconnect_timer.stop()
         for identifier in range(1, len(HOTKEY_ACTIONS) + 1):
             ctypes.windll.user32.UnregisterHotKey(None, identifier)
         self.qt.removeNativeEventFilter(self.hotkey_filter)

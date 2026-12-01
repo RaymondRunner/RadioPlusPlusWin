@@ -8,11 +8,12 @@ A Windows radio player built with Qt/PySide6 and libmpv. Discover stations throu
 - Browse stations, listen before saving, add your own URLs, and remove saved stations.
 - Import or share a single station from **My Stations** using a JSON file. **Preferences → Security** saves and restores a backup of the full station list; restoring asks for confirmation and leaves other settings unchanged.
 - The player shows the current station, a permanent song-title line (“No song” when no metadata is available), and a compact station list. The list shows up to seven rows; its vertical scrollbar appears when needed and the popup stays above the Windows taskbar.
-- A `?` icon sits beside the song title, including when it says “No song”. Song recognition is not yet configured; the button explains that it needs an external service.
+- A `?` icon sits beside the song title, including when it says “No song”. Add your own AudD API token under **Preferences → Security** to identify the current song on demand. Clicking `?` captures 12 seconds from the stream and uploads only that sample to AudD; nothing is analyzed automatically. The result (or an error) appears in the song-title line, without opening a dialog. AudD may charge for requests. The token is stored unencrypted in `%APPDATA%\RadioPlusPlusQt\settings.json`; protect this file and do not share it. Recognition requires an active stream and an internet connection.
 - Previous, play/pause, stop, next, add/remove, settings, minimize, and close controls use tintable PNG icons from `resources/icons/default/`. Appearance's icon color changes the PNG glyphs independently of button backgrounds.
 - Global, configurable keyboard shortcuts work while the main window is hidden: `Ctrl+Alt+Left` (previous), `Ctrl+Alt+Right` (next), `Ctrl+Alt+P` (play/pause), and `Ctrl+Alt+S` (stop). Windows will report shortcuts already claimed by other applications.
 - **Preferences → Appearance** controls fonts, colors, and icon packs, and can follow the Windows accent color without losing your manually selected accent. **Preferences → Shortcuts** customizes keys. **Preferences → Languages** offers English, Spanish, and French; changing language restarts the app in the tray.
 - yt-dlp resolves supported page links (including YouTube) in the background. Direct radio streams go straight to mpv. When adding your own station, you can explicitly enable yt-dlp for its URL.
+- Streams have no playback time limit. If a stream ends or fails (including an Internet outage), the player shows a connection error, restores the station name, and retries indefinitely with delays up to one minute. Stopping or switching stations cancels old retries; YouTube links are resolved again with yt-dlp on every attempt.
 
 ## Build on Windows
 
@@ -23,7 +24,7 @@ python -m pip install -r requirements.txt
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-The script downloads a pinned libmpv NuGet package, verifies its SHA-256, and builds `dist\RadioPlusPlus-Qt.exe` if that filename is free. Otherwise it chooses the first available `RadioPlusPlus-Qt-v1.exe`, `-v2.exe`, and so on, without overwriting previous executables. The build includes Python, yt-dlp, the default icon pack, and the translations. The single-file executable extracts its contents to a temporary directory when launched.
+The script downloads a pinned libmpv NuGet package, verifies its SHA-256, and builds `dist\RadioPlusPlus-Qt.exe` if that filename is free. Otherwise it chooses the first available `RadioPlusPlus-Qt-v1.exe`, `-v2.exe`, and so on, without overwriting previous executables. The build includes Python, yt-dlp, imageio-ffmpeg (for on-demand sampling), the default icon pack, and the translations. The single-file executable extracts its contents to a temporary directory when launched.
 
 To run from source, place `libmpv-2.dll` alongside `app.py` and run `python app.py`.
 
